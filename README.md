@@ -15,7 +15,7 @@ It provides:
 - Easy dot-based access of individual regressors
 - Tags to quickly access and modify (shuffle, zero-out, etc.) regressors of the same group (e.g. stimulus, choice and reward regressors can all be tagged as "task" and accessed together with that tag)
 - Kernel reconstruction from weights and basis functions
-- GPU-accelerated Poisson GLM fitting (PyTorch), with regularization
+- GPU-accelerated Poisson GLM fitting (PyTorch CUDA or Apple Silicon MPS), with regularization
 - Sklearn-compatible estimator API
 - Convenience scoring metrics
 
@@ -99,6 +99,9 @@ Y = Y.reshape(-1, 1)
 
 ### 3. Fit Poisson GLM on CPU or GPU
 
+`device=None` selects CUDA if available, otherwise Apple Silicon MPS, otherwise CPU.
+Pass an explicit device to pin the backend (`"cpu"`, `"cuda"`, `"mps"`, or a `torch.device`).
+
 ```python
 from damn.fit import fit_poisson_glm_lbfgs
 
@@ -110,6 +113,14 @@ W, b, train_loss_hist, val_loss_hist, train_bps_hist, val_bps_hist = fit_poisson
 	val_fraction=0.1,
 	early_stopping="train",
 	patience=10,
+)
+
+# Apple Silicon GPU (PyTorch MPS)
+W, b, train_loss_hist, val_loss_hist, train_bps_hist, val_bps_hist = fit_poisson_glm_lbfgs(
+	X=X,
+	Y=Y,
+	alpha=1e-8,
+	device="mps",
 )
 ```
 

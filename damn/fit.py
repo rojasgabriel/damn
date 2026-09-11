@@ -27,6 +27,33 @@ import numpy as np
 CLAMP = 8 # upper clamp on eta to prevent exploding rates/gradients
 
 
+def _resolve_device(device=None):
+    """Resolve `device=None` to CUDA, then MPS, then CPU. Explicit requests must exist."""
+    if device is None:
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(f"Requested device {resolved} but CUDA is not available.")
+    if resolved.type == "mps":
+        mps = getattr(torch.backends, "mps", None)
+        if mps is None or not mps.is_available():
+            raise RuntimeError(f"Requested device {resolved} but MPS is not available.")
+    return resolved
+
+
+def _empty_accelerator_cache(device):
+    device = torch.device(device)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        torch.mps.empty_cache()
+
+
 def _format_alpha(alpha, N, device):
     """Normalize alpha to shape (1, N) for consistent per-target regularization."""
     alpha_arr = np.asarray(alpha, dtype=np.float32)
@@ -69,9 +96,8 @@ def fit_poisson_glm_best_alpha_per_target(
         history: dict mapping alpha -> (train_loss_hist, val_loss_hist)
     """
 
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    
+    device = _resolve_device(device)
+
     assert val_fraction > 0, "val_fraction must be > 0 to select best alpha based on validation loss"
     # compute train inds and val inds from val_fraction
     val_inds = np.random.choice(X.shape[0], size=int(X.shape[0] * val_fraction), replace=False)
@@ -179,11 +205,8 @@ def fit_poisson_glm_best_alpha(
         history: dict mapping alpha -> (train_loss_hist, val_loss_hist)
     """
 
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    
+    device = _resolve_device(device)
 
-    
     assert val_fraction > 0, "val_fraction must be > 0 to select best alpha based on validation loss"
     # compute train inds and val inds from val_fraction
     val_inds = np.random.choice(X.shape[0], size=int(X.shape[0] * val_fraction), replace=False)
@@ -294,11 +317,8 @@ def fit_poisson_glm_lbfgs(
     b_init=None
 ):
 
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    if device == "cuda":
-        torch.cuda.empty_cache()
+    device = _resolve_device(device)
+    _empty_accelerator_cache(device)
 
     # remove X entries if all zero, all nan or all the same, save those inds to put back later
     bad_cols = np.where(np.all(X == 0, axis=0) | np.all(np.isnan(X), axis=0) | np.all(X == X[0,:], axis=0))[0]
@@ -428,7 +448,7 @@ def fit_poisson_glm_lbfgs(
     Wcpu = W.detach().cpu().numpy()
     bcpu = b.detach().cpu().numpy()
 
-    torch.cuda.empty_cache()
+    _empty_accelerator_cache(device)
     if not per_target_loss:
         # add back in the bad columns we removed at the beginning, filling with zeros
         if len(bad_cols) > 0:
@@ -489,26 +509,29 @@ def fit_poisson_glm_adam(
     b_init=None
 ):
 
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    if device == "cuda":
-        torch.cuda.empty_cache()
+    device = _resolve_device(device)
+    _empty_accelerator_cache(device)
+    use_cuda = device.type == "cuda"
 
     X_train, Y_train, X_val, Y_val, has_val = _prepare_data(
         X, Y, val_fraction, val_inds, seed
     )
 
-
-    X_train_cpu = torch.from_numpy(X_train).float().pin_memory()
-    Y_train_cpu = torch.from_numpy(Y_train).float().pin_memory()
+    X_train_cpu = torch.from_numpy(X_train).float()
+    Y_train_cpu = torch.from_numpy(Y_train).float()
+    if use_cuda:
+        X_train_cpu = X_train_cpu.pin_memory()
+        Y_train_cpu = Y_train_cpu.pin_memory()
 
     N = Y_train_cpu.shape[1]
     alpha = _format_alpha(alpha, N, device)
 
     if has_val:
-        X_val_cpu = torch.from_numpy(X_val).float().pin_memory()
-        Y_val_cpu = torch.from_numpy(Y_val).float().pin_memory()
+        X_val_cpu = torch.from_numpy(X_val).float()
+        Y_val_cpu = torch.from_numpy(Y_val).float()
+        if use_cuda:
+            X_val_cpu = X_val_cpu.pin_memory()
+            Y_val_cpu = Y_val_cpu.pin_memory()
 
     T_train, p = X_train_cpu.shape
 
@@ -544,9 +567,9 @@ def fit_poisson_glm_adam(
             end = min(start + batch_size, T_train)
             idx = perm[start:end] # randomly permute to break temporal correlations
 
-            # Stream batch to GPU
-            Xb = X_train_cpu[idx].to(device, non_blocking=True)
-            Yb = Y_train_cpu[idx].to(device, non_blocking=True)
+            # Stream batch to accelerator
+            Xb = X_train_cpu[idx].to(device, non_blocking=use_cuda)
+            Yb = Y_train_cpu[idx].to(device, non_blocking=use_cuda)
 
             optimizer.zero_grad(set_to_none=True)
             loss = _poisson_loss(W, b, Xb, Yb, alpha)
@@ -618,7 +641,7 @@ def fit_poisson_glm_adam(
     Wcpu = W.detach().cpu().numpy()
     bcpu = b.detach().cpu().numpy()
 
-    torch.cuda.empty_cache()
+    _empty_accelerator_cache(device)
 
     if not per_target_loss:
         return (
@@ -771,8 +794,9 @@ def _evaluate_streamed(W, b, X_cpu, Y_cpu, alpha, device, eval_batch_size):
         for start in range(0, X_cpu.shape[0], eval_batch_size):
             end = min(start + eval_batch_size, X_cpu.shape[0])
 
-            Xb = X_cpu[start:end].to(device, non_blocking=True)
-            Yb = Y_cpu[start:end].to(device, non_blocking=True)
+            non_blocking = torch.device(device).type == "cuda"
+            Xb = X_cpu[start:end].to(device, non_blocking=non_blocking)
+            Yb = Y_cpu[start:end].to(device, non_blocking=non_blocking)
 
             #eta = Xb @ W + b   # NO clamp
             eta = torch.clamp(Xb @ W + b, max=CLAMP)
@@ -873,25 +897,28 @@ def choose_optimizer(X, Y, buffer_factor=1.2,):
     total_mem_needed = (X_mem + Y_mem + W_mem + b_mem) * buffer_factor
     print(f'Total memory needed for LBFGS: {total_mem_needed / 1e9:.2e} GB (X: {X_mem / 1e9:.2e} GB, Y: {Y_mem / 1e9:.2e} GB, W: {W_mem / 1e9:.2e} GB, b: {b_mem / 1e9:.2e} GB)')
 
-    # Check GPU memory
+    def _choose_for_memory(mem_bytes):
+        if total_mem_needed < mem_bytes:
+            return "lbfgs", None
+        batch_W_mem = p * N * xbytes
+        batch_b_mem = N * xbytes
+        batch_size = int((mem_bytes / buffer_factor - batch_W_mem - batch_b_mem) / (p * xbytes + N * ybytes))
+        return "adam", max(batch_size, 1)
+
     if torch.cuda.is_available():
-        gpu_mem = torch.cuda.get_device_properties(0).total_memory
-        if total_mem_needed < gpu_mem:
-            return "lbfgs", None
+        return _choose_for_memory(torch.cuda.get_device_properties(0).total_memory)
+
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        if hasattr(torch, "mps") and hasattr(torch.mps, "recommended_max_memory"):
+            mps_mem = torch.mps.recommended_max_memory()
         else:
-            # pick minibatch size so that it would fit in GPU memory
-            # We can estimate the memory for a single batch as:
-            batch_W_mem = p * N * xbytes
-            batch_b_mem = N * xbytes
-            batch_size = int((gpu_mem / buffer_factor - batch_W_mem - batch_b_mem) / (p * xbytes + N * ybytes))
-            return "adam", batch_size
-    else:
-        print('WARNING: NO GPU AVAILIBLE')
-        return None, None
-        # CPU fallback: assume ~16GB available, same logic
-        cpu_mem_limit = 16 * 1024**3
-        if total_mem_needed < cpu_mem_limit:
-            return "lbfgs", None
-        else:
-            batch_size = min(max(1, int(T * 0.01)), 4096)
-            return "adam", batch_size
+            # ponytail: older PyTorch has no MPS total-memory query; conservative 8GB cap
+            mps_mem = 8 * 1024**3
+        return _choose_for_memory(mps_mem)
+
+    print('WARNING: NO GPU AVAILIBLE')
+    cpu_mem_limit = 16 * 1024**3
+    if total_mem_needed < cpu_mem_limit:
+        return "lbfgs", None
+    batch_size = min(max(1, int(T * 0.01)), 4096)
+    return "adam", batch_size
