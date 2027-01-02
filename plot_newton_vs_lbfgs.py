@@ -96,11 +96,11 @@ def plot(data, output):
     # key, title, x label, y label, log x, log y, and for each label: method -> (x, y, alignment) in axis fractions
     panels = [
         ("alphas", "GPU, 32 units", "number of penalties", "time (s)", False, False,
-         {"lbfgs": (0.62, 0.86, "right"), "newton": (0.98, 0.26, "right")}),
+         {"lbfgs": (0.62, 0.84, "right"), "newton": (0.98, 0.3, "right")}),
         ("units", "GPU, 11 penalties", "number of units", "time (s)", True, True,
-         {"lbfgs": (0.03, 0.97, "left"), "newton": (0.42, 0.2, "left")}),
+         {"lbfgs": (0.03, 0.82, "left"), "newton": (0.42, 0.2, "left")}),
         ("columns", "GPU, 32 units, 1 penalty", "number of columns", "time (s)", True, True,
-         {"lbfgs": (0.2, 0.55, "left"), "newton": (0.3, 0.12, "left")}),
+         {"lbfgs": (0.66, 0.3, "left"), "newton": (0.5, 0.66, "right")}),
         ("cpu", "CPU with 4 cores, 11 penalties", "number of units", "time (s)", True, True,
          {"DAMN Newton": (0.66, 0.76, "left"), "DAMN L-BFGS": (0.66, 0.845, "left"),
           "scikit-learn newton-cholesky": (0.66, 1.0, "left"), "scikit-learn lbfgs": (0.66, 0.93, "left")}),
